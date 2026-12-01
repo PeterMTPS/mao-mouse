@@ -303,6 +303,9 @@ fn run(args: &Args) -> Result<(), String> {
         ctrl.update(&obs, fw as f32, fh as f32, t);
         if let Some(w) = log.as_mut() {
             write_log(w, t, &dets, ctrl.mouse.left_is_down());
+            if frames % 30 == 0 {
+                let _ = w.flush(); // não perde o registro se o app travar
+            }
         }
 
         for ev in ctrl.pop_events() {
