@@ -14,8 +14,10 @@ const PALM: usize = 192;
 const LM: usize = 224;
 const PALM_SCORE: f32 = 0.3; // baixo de propósito: o modelo dos pontos confirma se é mão
 const NMS_IOU: f32 = 0.3;
-const PRESENCE: f32 = 0.5;
+const PRESENCE: f32 = 0.5; // mão nova
+const PRESENCE_TRACK: f32 = 0.4; // mão que já estava sendo acompanhada
 const MAX_HANDS: usize = 2;
+const COAST_FRAMES: u32 = 2; // quadros que uma mão perdida continua sendo procurada onde deveria estar
 const TRACK_IDS: [usize; 12] = [0, 1, 2, 3, 5, 6, 9, 10, 13, 14, 17, 18];
 
 /// Imagem RGB (3 bytes por pixel, de cima para baixo).
@@ -29,7 +31,30 @@ pub struct Image<'a> {
 pub struct HandDet {
     pub pts: [[f32; 3]; 21],   // px da imagem (x, y) + profundidade relativa
     pub world: [[f32; 3]; 21], // metros, centrado na mão
-    presence: f32,
+    pub presence: f32,
+}
+
+struct Track {
+    pts: [[f32; 3]; 21],
+    vel: (f32, f32), // deslocamento da palma por quadro, px
+    missed: u32,
+}
+
+fn palm_center(p: &[[f32; 3]; 21]) -> (f32, f32) {
+    let ids = [0, 5, 9, 13, 17];
+    (ids.iter().map(|&i| p[i][0]).sum::<f32>() / 5.0, ids.iter().map(|&i| p[i][1]).sum::<f32>() / 5.0)
+}
+
+/// Recorte do próximo quadro: sai dos pontos do último, adiantado pela velocidade
+/// da mão e um pouco maior quando ela se move rápido (senão ela sai do recorte).
+fn predicted_roi(t: &Track) -> Roi {
+    let mut r = roi_from_landmarks(&t.pts);
+    let k = 0.8 * (t.missed + 1) as f32;
+    r.cx += t.vel.0 * k;
+    r.cy += t.vel.1 * k;
+    let speed = t.vel.0.hypot(t.vel.1) * k / r.size;
+    r.size *= 1.0 + (1.5 * speed).min(0.25);
+    r
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -224,7 +249,7 @@ pub struct Detector {
     palm: Session,
     lm: Session,
     anchors: Vec<(f32, f32)>,
-    tracked: Vec<[[f32; 3]; 21]>,
+    tracked: Vec<Track>,
     frame_i: u64,
     pub backend: &'static str,
     buf: Vec<f32>,
@@ -325,48 +350,70 @@ impl Detector {
 
     /// Acha/acompanha até duas mãos neste quadro.
     pub fn process(&mut self, img: &Image) -> Result<Vec<HandDet>, String> {
-        let mut rois: Vec<Roi> = self.tracked.iter().map(roi_from_landmarks).collect();
-        let n_tracked = rois.len();
-        // sem mão: procura a palma em todo quadro; com uma: a cada 3 (atrás da segunda)
-        let need_palm = rois.len() < MAX_HANDS && (rois.is_empty() || self.frame_i % 3 == 0);
         self.frame_i += 1;
-        if need_palm {
-            for d in self.detect_palms(img)? {
-                let r = roi_from_palm(&d);
-                if rois.iter().any(|o| ((r.cx - o.cx).powi(2) + (r.cy - o.cy).powi(2)).sqrt() < 0.5 * o.size) {
-                    continue; // essa mão já está sendo acompanhada
-                }
-                rois.push(r);
-                if rois.len() >= MAX_HANDS {
-                    break;
-                }
+        let mut found: Vec<(HandDet, (f32, f32))> = vec![];
+        let mut coasting: Vec<Track> = vec![];
+        for t in std::mem::take(&mut self.tracked) {
+            let h = self.landmarks(img, &predicted_roi(&t))?;
+            if h.presence >= PRESENCE_TRACK {
+                let (a, b) = (palm_center(&t.pts), palm_center(&h.pts));
+                let n = (t.missed + 1) as f32;
+                found.push((h, ((b.0 - a.0) / n, (b.1 - a.1) / n)));
+            } else if t.missed < COAST_FRAMES {
+                coasting.push(Track { missed: t.missed + 1, ..t });
             }
         }
-        let mut hands = vec![];
-        for (k, roi) in rois.iter().enumerate() {
-            let mut h = self.landmarks(img, roi)?;
-            if k >= n_tracked && h.presence >= 0.3 {
-                // mão nova: segunda passada com o recorte calculado pelos próprios pontos
-                h = self.landmarks(img, &roi_from_landmarks(&h.pts))?;
-            }
-            if h.presence >= PRESENCE {
-                hands.push(h);
+        // a palma é procurada quando falta mão ou uma acabou de se perder (no mesmo
+        // quadro, para não perder tempo); com uma mão só, a cada 3 quadros
+        let need_palm = found.len() < MAX_HANDS && (found.is_empty() || !coasting.is_empty() || self.frame_i % 3 == 0);
+        if need_palm {
+            for d in self.detect_palms(img)? {
+                if found.len() >= MAX_HANDS {
+                    break;
+                }
+                let r = roi_from_palm(&d);
+                let known = found.iter().any(|(h, _)| {
+                    let o = roi_from_landmarks(&h.pts);
+                    (r.cx - o.cx).hypot(r.cy - o.cy) < 0.5 * o.size
+                });
+                if known {
+                    continue;
+                }
+                let mut h = self.landmarks(img, &r)?;
+                if h.presence >= 0.3 {
+                    // mão nova: segunda passada com o recorte calculado pelos próprios pontos
+                    h = self.landmarks(img, &roi_from_landmarks(&h.pts))?;
+                }
+                if h.presence >= PRESENCE {
+                    found.push((h, (0.0, 0.0)));
+                }
             }
         }
         // a mesma mão achada duas vezes: fica a de maior confiança
-        hands.sort_by(|a, b| b.presence.partial_cmp(&a.presence).unwrap());
-        let mut uniq: Vec<HandDet> = vec![];
-        for h in hands {
-            let dup = uniq.iter().any(|u| {
-                let palm = ((u.pts[0][0] - u.pts[9][0]).powi(2) + (u.pts[0][1] - u.pts[9][1]).powi(2)).sqrt();
-                ((h.pts[9][0] - u.pts[9][0]).powi(2) + (h.pts[9][1] - u.pts[9][1]).powi(2)).sqrt() < 0.3 * palm
+        found.sort_by(|a, b| b.0.presence.partial_cmp(&a.0.presence).unwrap());
+        let mut uniq: Vec<(HandDet, (f32, f32))> = vec![];
+        for (h, v) in found {
+            let dup = uniq.iter().any(|(u, _)| {
+                let palm = (u.pts[0][0] - u.pts[9][0]).hypot(u.pts[0][1] - u.pts[9][1]);
+                (h.pts[9][0] - u.pts[9][0]).hypot(h.pts[9][1] - u.pts[9][1]) < 0.3 * palm
             });
             if !dup {
-                uniq.push(h);
+                uniq.push((h, v));
             }
         }
-        self.tracked = uniq.iter().map(|h| h.pts).collect();
-        Ok(uniq)
+        self.tracked = uniq.iter().map(|(h, v)| Track { pts: h.pts, vel: *v, missed: 0 }).collect();
+        for c in coasting {
+            let palm = (c.pts[0][0] - c.pts[9][0]).hypot(c.pts[0][1] - c.pts[9][1]);
+            let (cx, cy) = palm_center(&c.pts);
+            let near = self.tracked.iter().any(|t| {
+                let (x, y) = palm_center(&t.pts);
+                (x - cx).hypot(y - cy) < palm
+            });
+            if !near && self.tracked.len() < MAX_HANDS {
+                self.tracked.push(c);
+            }
+        }
+        Ok(uniq.into_iter().map(|(h, _)| h).collect())
     }
 }
 

@@ -56,7 +56,7 @@ Com o painel em foco:
 ## Opções
 
 ```
-MaoMouse.exe [--camera N] [--sem-mouse] [--mostrar-cursor] [--manter-console] [--gpu]
+MaoMouse.exe [--camera N] [--sem-mouse] [--mostrar-cursor] [--manter-console] [--gpu] [--registro arquivo.csv]
 ```
 
 - `--camera N`: usa outra câmera (a primeira é a 0).
@@ -64,6 +64,7 @@ MaoMouse.exe [--camera N] [--sem-mouse] [--mostrar-cursor] [--manter-console] [-
 - `--mostrar-cursor`: não esconde a setinha.
 - `--manter-console`: não minimiza o console.
 - `--gpu`: roda os modelos na placa de vídeo (DirectML). Para modelos pequenos assim, o processador costuma ser mais rápido.
+- `--registro arquivo.csv`: grava, a cada quadro, os pontos das mãos que o modelo viu e se o botão estava apertado. Nenhuma imagem é gravada. Serve para investigar problemas de reconhecimento.
 
 ## Problemas comuns
 
@@ -73,8 +74,8 @@ MaoMouse.exe [--camera N] [--sem-mouse] [--mostrar-cursor] [--manter-console] [-
 
 ## Código
 
-- `tracker.rs`: modelos de palma e de pontos da mão, rodando no ONNX Runtime. A palma só é procurada quando falta uma mão. Nos outros quadros, o recorte vem dos pontos do quadro anterior.
-- `gestures.rs`: transforma os 21 pontos de cada mão em ações. A pinça é medida em 3D, então girar a mão não clica. Os testes usam mãos simuladas (`cargo test`).
+- `tracker.rs`: modelos de palma e de pontos da mão, rodando no ONNX Runtime. A palma só é procurada quando falta uma mão. Nos outros quadros, o recorte vem dos pontos do quadro anterior, adiantado pela velocidade da mão.
+- `gestures.rs`: transforma os 21 pontos de cada mão em ações. A pinça é medida na imagem, da ponta do polegar até a última falange do dedo. A estimativa de profundidade só serve para não clicar quando a mão está de lado. Os testes usam mãos simuladas (`cargo test`).
 - `camera.rs`: captura pelo Media Foundation.
 - `win.rs`: cuida da parte do Windows:
   - mouse (`SendInput`) e toque (`InjectTouchInput`);

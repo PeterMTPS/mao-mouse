@@ -19,8 +19,10 @@ pub type P2 = (f32, f32);
 pub const WRIST: usize = 0;
 pub const THUMB_TIP: usize = 4;
 pub const INDEX_MCP: usize = 5;
+pub const INDEX_DIP: usize = 7;
 pub const INDEX_TIP: usize = 8;
 pub const MIDDLE_MCP: usize = 9;
+pub const MIDDLE_DIP: usize = 11;
 pub const MIDDLE_TIP: usize = 12;
 pub const TIPS: [usize; 5] = [4, 8, 12, 16, 20];
 pub const BONES: [(usize, usize); 21] = [
@@ -42,17 +44,21 @@ pub const HAND_SCREEN: f32 = 0.085; // tamanho da palma desenhada (fração da a
 pub const HAND_SIZE_MIN: f32 = 0.6;
 pub const HAND_SIZE_MAX: f32 = 2.5;
 const CONFIRM_FRAMES: u32 = 2; // quadros seguidos para confirmar uma pinça
-const RELEASE_FRAMES: u32 = 2;
-const RELEASE_FRAMES_DRAG: u32 = 3; // ao arrastar, soltar exige mais certeza
+const RELEASE_FRAMES: u32 = 2; // toque com duas mãos
+const RELEASE_TIME: f64 = 0.08; // s com os dedos abertos para soltar o clique
+const RELEASE_TIME_DRAG: f64 = 0.2; // ao arrastar, soltar exige mais certeza
+const RELEASE_SPEED_MARGIN: f32 = 0.04; // por palma/s (até 0,15): com a mão rápida (borrada), soltar exige abrir mais
+const SURE_PRESENCE: f32 = 0.6; // quadros com menos confiança não mudam o estado da pinça
 const STRONG_PINCH: f32 = 0.7; // pinça bem fechada confirma na hora
 pub const LOCK_MARGIN: f32 = 0.12; // a mira trava quando a pinça está chegando
 const UNLOCK_MARGIN: f32 = 0.06;
 const CLOSING_RATE: f32 = 1.2; // dedos fechando mais rápido que isso (por segundo) travam a mira
 const CLOSING_HOLD: f64 = 0.12;
-const VETO_2D: f32 = 0.6; // na imagem os dedos estão claramente separados: não é pinça
+const VETO_3D: f32 = 0.45; // em 3D os dedos estão claramente separados (mão de lado): não é pinça
 const DRAG_START: f32 = 0.012; // movimento (fração da altura da tela) para começar a arrastar
 const FREEZE_AFTER_CLICK: f64 = 0.25;
-const LOST_GRACE: f64 = 0.35; // s sem ver a mão antes de soltar o botão
+const LOST_GRACE: f64 = 0.35; // s sem ver a mão antes de considerá-la perdida
+const HOLD_GRACE: f64 = 0.8; // o mesmo com o botão apertado (a mão some fácil quando borra no arrasto)
 pub const FADE_TIME: f64 = 0.5;
 pub const PULSE_TIME: f64 = 0.35;
 const TOUCH_WAIT: f64 = 0.18; // s esperando a outra mão antes de clicar (pode ser zoom)
@@ -77,6 +83,8 @@ pub const CALIB_STEPS: [(&str, &str); 3] = [
 const CALIB_READY: f64 = 0.8;
 const CALIB_HOLD: f64 = 1.0;
 const CALIB_TIMEOUT: f64 = 15.0;
+/// Muda quando a medida da pinça muda: a calibração salva deixa de valer.
+pub const SETTINGS_VERSION: u32 = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -107,6 +115,8 @@ impl Visual {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    #[serde(default)]
+    pub version: u32,
     pub region_w: f32,
     pub on_i: f32,
     pub off_i: f32,
@@ -119,13 +129,19 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { region_w: 0.5, on_i: 0.30, off_i: 0.45, on_m: 0.30, off_m: 0.45,
+        Settings { version: SETTINGS_VERSION, region_w: 0.5, on_i: 0.25, off_i: 0.40, on_m: 0.25, off_m: 0.40,
                    calibrated: false, visual: Visual::Real, hand_size: 1.0 }
     }
 }
 
 impl Settings {
     pub fn sanitize(&mut self) {
+        if self.version != SETTINGS_VERSION {
+            let d = Settings::default();
+            (self.on_i, self.off_i, self.on_m, self.off_m) = (d.on_i, d.off_i, d.on_m, d.off_m);
+            self.calibrated = false;
+            self.version = SETTINGS_VERSION;
+        }
         self.region_w = clamp(self.region_w, REGION_W_MIN, REGION_W_MAX);
         self.hand_size = clamp(self.hand_size, HAND_SIZE_MIN, HAND_SIZE_MAX);
         for (on, off) in [(&mut self.on_i, &mut self.off_i), (&mut self.on_m, &mut self.off_m)] {
@@ -163,6 +179,18 @@ fn angle3(u: [f32; 3], v: [f32; 3]) -> f32 {
 
 fn sub3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+/// Distância do ponto `p` ao segmento `a`-`b`.
+fn seg_dist3(p: [f32; 3], a: [f32; 3], b: [f32; 3]) -> f32 {
+    let (ab, ap) = (sub3(b, a), sub3(p, a));
+    let len2 = dot3(ab, ab);
+    let t = if len2 > 1e-12 { clamp(dot3(ap, ab) / len2, 0.0, 1.0) } else { 0.0 };
+    dist3(p, [a[0] + ab[0] * t, a[1] + ab[1] * t, a[2] + ab[2] * t])
 }
 
 pub fn percentile(values: &[f32], q: f32) -> f32 {
@@ -232,15 +260,15 @@ impl OneEuro {
 pub struct HandObs {
     pub pts: [P2; 21],               // pixels da câmera (imagem espelhada)
     pub world: Option<[[f32; 3]; 21]>, // metros (3D), se disponível
+    pub presence: f32,               // confiança do reconhecimento, 0..1
 }
 
 #[derive(Clone)]
 pub struct Measures {
     pub pts: [P2; 21],
     pub anchor: P2,     // base do indicador/médio, px da câmera
-    pub r_i: f32,       // distância polegar-indicador / tamanho da palma (3D)
-    pub r_m: f32,       // distância polegar-médio / tamanho da palma (3D)
-    pub r2_i: f32,      // o mesmo medido na imagem (2D)
+    pub r_i: f32,       // ponta do polegar até a falange da ponta do indicador / tamanho da palma
+    pub r_m: f32,       // o mesmo com o dedo médio
     pub curl: [f32; 4], // quanto cada dedo está dobrado (graus)
     pub palm_px: f32,   // tamanho da palma em px da câmera, como se estivesse de frente
 }
@@ -254,13 +282,6 @@ pub fn measure(obs: &HandObs) -> Measures {
         }
     };
     let size = dist3(p3(WRIST), p3(MIDDLE_MCP)).max(1e-9);
-    let r_i = dist3(p3(THUMB_TIP), p3(INDEX_TIP)) / size;
-    let r_m = dist3(p3(THUMB_TIP), p3(MIDDLE_TIP)) / size;
-    let size2 = dist(pts[WRIST], pts[MIDDLE_MCP])
-        .max(dist(pts[WRIST], pts[INDEX_MCP]) / 0.95)
-        .max(dist(pts[INDEX_MCP], pts[17]) / 0.62)
-        .max(1e-6);
-    let r2_i = dist(pts[THUMB_TIP], pts[INDEX_TIP]) / size2;
     let mut curl = [0.0; 4];
     for (k, f) in FINGERS.iter().enumerate() {
         curl[k] = angle3(sub3(p3(f[1]), p3(f[0])), sub3(p3(f[2]), p3(f[1])))
@@ -283,10 +304,25 @@ pub fn measure(obs: &HandObs) -> Measures {
         }
     }
     if palm_px <= 0.0 {
-        palm_px = size2;
+        palm_px = dist(pts[WRIST], pts[MIDDLE_MCP])
+            .max(dist(pts[WRIST], pts[INDEX_MCP]) / 0.95)
+            .max(dist(pts[INDEX_MCP], pts[17]) / 0.62)
+            .max(1e-6);
     }
+    // Pinça: ponta do polegar até a última falange do dedo (o polegar encosta na
+    // polpa, não na ponta). Medida na imagem: com os dedos encostados dá ~0,1 e
+    // com a mão aberta ~0,7. Em 3D a profundidade estimada é imprecisa e os dedos
+    // nunca chegam perto (~0,25 encostados), então o 3D só serve de veto: dedos
+    // separados em profundidade, com a mão de lado, não são pinça.
+    let flat = |i: usize| [pts[i].0, pts[i].1, 0.0];
+    let pinch = |dip: usize, tip: usize| {
+        let r2 = seg_dist3(flat(THUMB_TIP), flat(dip), flat(tip)) / palm_px;
+        let r3 = seg_dist3(p3(THUMB_TIP), p3(dip), p3(tip)) / size;
+        if r3 > VETO_3D { r2.max(r3) } else { r2 }
+    };
+    let (r_i, r_m) = (pinch(INDEX_DIP, INDEX_TIP), pinch(MIDDLE_DIP, MIDDLE_TIP));
     let anchor = ((pts[INDEX_MCP].0 + pts[MIDDLE_MCP].0) / 2.0, (pts[INDEX_MCP].1 + pts[MIDDLE_MCP].1) / 2.0);
-    Measures { pts, anchor, r_i, r_m, r2_i, curl, palm_px }
+    Measures { pts, anchor, r_i, r_m, curl, palm_px }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -412,6 +448,10 @@ pub struct HandState {
     locked: Option<P2>,
     closing_until: f64,
     pub need_open: bool,
+    pub presence: f32,
+    pub speed: f32, // palmas por segundo
+    cam_anchor: Option<P2>,
+    grace: f64,
 }
 
 impl HandState {
@@ -440,6 +480,10 @@ impl HandState {
             locked: None,
             closing_until: 0.0,
             need_open: true,
+            presence: 0.0,
+            speed: 0.0,
+            cam_anchor: None,
+            grace: LOST_GRACE,
         }
     }
 
@@ -458,20 +502,28 @@ impl HandState {
         self.progress_i = 0.0;
         self.progress_m = 0.0;
         self.need_open = true; // só clica depois de ver a mão aberta
+        self.speed = 0.0;
+        self.cam_anchor = None;
     }
 
     pub fn alive(&self, now: f64) -> bool {
-        now - self.last_seen < LOST_GRACE
+        now - self.last_seen < self.grace
+    }
+
+    fn fade_time(&self) -> f64 {
+        FADE_TIME.max(self.grace)
     }
 
     /// Devolve true se a mão estava sumida há tempo demais e o acompanhamento recomeçou.
     fn update(&mut self, obs: &HandObs, c: &Ctx, now: f64, dt: f32, busy: bool) -> bool {
-        let restarted = now - self.last_seen > LOST_GRACE;
+        let gap = (now - self.last_seen) as f32;
+        let restarted = now - self.last_seen > self.grace;
         if restarted {
             self.reset();
         }
         self.last_seen = now;
         self.fresh = true;
+        self.presence = obs.presence;
         let m = measure(obs);
         if !self.started {
             self.r_i = m.r_i;
@@ -490,6 +542,11 @@ impl HandState {
         }
         let (r_i, r_m) = (self.r_i, self.r_m);
         self.scale = c.hand_px / clamp(self.palm_px, 15.0, 2000.0);
+        if let Some(a) = self.cam_anchor {
+            let v = dist(a, m.anchor) / gap.max(1e-3) / self.palm_px.max(1.0);
+            self.speed += 0.5 * (v - self.speed);
+        }
+        self.cam_anchor = Some(m.anchor);
 
         // formato da mão (suavizado), relativo à base dos dedos, já na escala da tela
         let mut shape = [(0.0f32, 0.0f32); 21];
@@ -543,15 +600,15 @@ impl HandState {
     }
 
     fn pinching(&self, c: &Ctx) -> bool {
-        let r2 = self.m.as_ref().map(|m| m.r2_i).unwrap_or(0.0);
-        self.r_i < c.on_i && self.r_i <= self.r_m && r2 < VETO_2D && !self.need_open
+        self.r_i < c.on_i && self.r_i <= self.r_m && !self.need_open
     }
 
     fn lost(&mut self, now: f64, paused: bool) {
         self.fresh = false;
+        let fade = clamp(1.0 - ((now - self.last_seen) / self.fade_time()) as f32, 0.0, 1.0);
         let v = &mut self.view;
         v.fresh = false;
-        v.fade = clamp(1.0 - ((now - self.last_seen) / FADE_TIME) as f32, 0.0, 1.0);
+        v.fade = fade;
         v.visible = v.fade > 0.0 && v.hand.is_some() && !paused;
     }
 
@@ -661,11 +718,12 @@ pub struct Controller {
     touch_cnt: u32,
     touch_release: u32,
     press_cnt: u32,
-    release_cnt: u32,
+    release_t: f64,
     right_cnt: u32,
     press_wait: Option<f64>,
     right_latched: bool,
     press_pos: P2,
+    press_target: P2, // onde a mão apontava no clique (o clique pode ter sido encaixado em outro ponto)
     dragging: bool,
     freeze: Option<(f64, P2)>,
     scroll_cnt: u32,
@@ -689,8 +747,9 @@ impl Controller {
             events: vec![], pulses: vec![], primary: 0, touching: false,
             hands: [HandState::new(hand_px), HandState::new(hand_px)],
             prev_t: None, last_move: None, last_click: None, cursor: None,
-            touch_cnt: 0, touch_release: 0, press_cnt: 0, release_cnt: 0, right_cnt: 0,
-            press_wait: None, right_latched: false, press_pos: (0.0, 0.0), dragging: false,
+            touch_cnt: 0, touch_release: 0, press_cnt: 0, release_t: 0.0, right_cnt: 0,
+            press_wait: None, right_latched: false, press_pos: (0.0, 0.0),
+            press_target: (0.0, 0.0), dragging: false,
             freeze: None, scroll_cnt: 0, scroll_lost: 0, scrolling: false, scroll_ref: 0.0,
             scroll_acc: 0.0, scroll_pos: (0.0, 0.0), frame_size: (640.0, 480.0),
         }
@@ -776,6 +835,7 @@ impl Controller {
         self.dragging = false;
         self.scrolling = false;
         self.press_cnt = 0;
+        self.release_t = 0.0;
         self.right_cnt = 0;
         self.scroll_cnt = 0;
         self.press_wait = None;
@@ -797,7 +857,7 @@ impl Controller {
 
     /// true enquanto alguma mão está na tela (o cursor normal fica escondido).
     pub fn hand_active(&self, now: f64) -> bool {
-        !self.paused && self.hands.iter().any(|h| now - h.last_seen < FADE_TIME)
+        !self.paused && self.hands.iter().any(|h| now - h.last_seen < h.fade_time())
     }
 
     pub fn pop_events(&mut self) -> Vec<Event> {
@@ -835,7 +895,7 @@ impl Controller {
                            ready: now - c.t0 >= CALIB_READY })
     }
 
-    fn calibration_update(&mut self, r_i: f32, r_m: f32, r2_i: f32, dt: f32, now: f64) {
+    fn calibration_update(&mut self, r_i: f32, r_m: f32, dt: f32, now: f64) {
         let Some(c) = self.calib.as_mut() else { return };
         if now - c.t0 < CALIB_READY {
             return;
@@ -850,7 +910,7 @@ impl Controller {
         }
         let ok = match c.step {
             0 => r_i > 0.35 && r_m > 0.35,
-            1 => r_i < 0.65 * c.open.0 && r_i < r_m && r2_i < VETO_2D,
+            1 => r_i < 0.65 * c.open.0 && r_i < r_m,
             _ => r_m < 0.65 * c.open.1 && r_m < r_i,
         };
         if !ok {
@@ -949,6 +1009,11 @@ impl Controller {
         self.frame_size = (fw, fh);
         self.pulses.retain(|p| now - p.0 < PULSE_TIME);
 
+        // com o botão apertado, a mão pode sumir por mais tempo sem soltar
+        let holding = self.mouse.left_is_down() || self.touching;
+        for (i, h) in self.hands.iter_mut().enumerate() {
+            h.grace = if holding && (i == self.primary || self.touching) { HOLD_GRACE } else { LOST_GRACE };
+        }
         let assigned = self.assign(obs, fw, now);
         let ctx = self.ctx();
         for i in 0..2 {
@@ -1076,7 +1141,7 @@ impl Controller {
 
         // calibração: a mão move o cursor, mas não clica
         if self.calib.is_some() {
-            self.calibration_update(r_i, r_m, m.r2_i, dt, now);
+            self.calibration_update(r_i, r_m, dt, now);
             self.move_cursor(target);
             let calib = self.calibration_status(now);
             self.hands[p].set_view(target, Mode::Calibrando, Role::Principal, c.hand_px, ViewFlags { calib, ..Default::default() });
@@ -1126,25 +1191,31 @@ impl Controller {
 
         // clique esquerdo / arrastar: polegar + indicador
         let mut cursor = target;
+        let sure = self.hands[p].presence >= SURE_PRESENCE;
         if self.mouse.left_is_down() {
-            let need = if self.dragging { RELEASE_FRAMES_DRAG } else { RELEASE_FRAMES };
-            self.release_cnt = if r_i > c.off_i { self.release_cnt + 1 } else { 0 };
-            if self.release_cnt >= need {
+            if sure {
+                let off = c.off_i + (RELEASE_SPEED_MARGIN * self.hands[p].speed).min(0.15);
+                self.release_t = if r_i > off { self.release_t + dt as f64 } else { 0.0 };
+            }
+            let need = if self.dragging { RELEASE_TIME_DRAG } else { RELEASE_TIME };
+            if self.release_t >= need {
                 let pos = self.cursor.unwrap_or(target);
                 self.mouse.left_up();
-                self.release_cnt = 0;
+                self.release_t = 0.0;
                 self.dragging = false;
                 self.freeze = Some((now + FREEZE_AFTER_CLICK, pos));
             } else {
-                if !self.dragging && dist(target, self.press_pos) > self.drag_px {
+                if !self.dragging && dist(target, self.press_target) > self.drag_px {
                     self.dragging = true;
                 }
                 cursor = if self.dragging { target } else { self.press_pos };
             }
         } else {
             let is_pinch = self.hands[p].pinching(c);
-            self.press_cnt = if is_pinch { self.press_cnt + 1 } else { 0 };
-            let mut ready = is_pinch && (self.press_cnt >= CONFIRM_FRAMES || r_i < c.on_i * STRONG_PINCH);
+            if sure {
+                self.press_cnt = if is_pinch { self.press_cnt + 1 } else { 0 };
+            }
+            let mut ready = sure && is_pinch && (self.press_cnt >= CONFIRM_FRAMES || r_i < c.on_i * STRONG_PINCH);
             let other = &self.hands[o];
             let other_closing = other.progress_i > 0.25 || now < other.closing_until;
             if ready && self.touch.is_some() && other.fresh && !other.need_open && other_closing {
@@ -1167,9 +1238,10 @@ impl Controller {
                 self.move_cursor(pos);
                 self.mouse.left_down();
                 self.press_cnt = 0;
-                self.release_cnt = 0;
+                self.release_t = 0.0;
                 self.press_wait = None;
                 self.press_pos = pos;
+                self.press_target = target;
                 self.dragging = false;
                 self.freeze = None;
                 self.last_click = Some((now, pos));
@@ -1186,8 +1258,10 @@ impl Controller {
                 }
             } else {
                 let is_right = r_m < c.on_m && r_m < r_i && !self.hands[p].need_open;
-                self.right_cnt = if is_right { self.right_cnt + 1 } else { 0 };
-                if is_right && (self.right_cnt >= CONFIRM_FRAMES || r_m < c.on_m * STRONG_PINCH) {
+                if sure {
+                    self.right_cnt = if is_right { self.right_cnt + 1 } else { 0 };
+                }
+                if sure && is_right && (self.right_cnt >= CONFIRM_FRAMES || r_m < c.on_m * STRONG_PINCH) {
                     let pos = if self.frozen(now, target) { self.freeze.unwrap().1 } else { target };
                     self.move_cursor(pos);
                     self.mouse.right_click();
@@ -1284,7 +1358,7 @@ mod tests {
             pts[i] = (x, y);
             world[i] = [x * K, y * K, zs.iter().find(|z| z.0 == i).map(|z| z.1).unwrap_or(0.0)];
         }
-        HandObs { pts, world: Some(world) }
+        HandObs { pts, world: Some(world), presence: 1.0 }
     }
 
     #[derive(Default)]
@@ -1423,6 +1497,21 @@ mod tests {
     }
 
     #[test]
+    fn quadro_incerto_nao_solta_o_arrasto() {
+        let mut r = Rig::new();
+        r.one(30, &OPEN);
+        r.one(4, &pinch_l());
+        r.run(10, &[obs(&pinch_l(), 0.04, 0.0, &[])]);
+        assert!(r.c.view().dragging);
+        let mut blur = obs(&OPEN, 0.04, 0.0, &[]);
+        blur.presence = 0.45;
+        r.run(10, &[blur]);
+        assert!(r.c.mouse.left_is_down(), "quadros com pouca confiança não soltam");
+        r.run(8, &[obs(&OPEN, 0.04, 0.0, &[])]);
+        assert_eq!(r.kinds(), vec!["LD", "LU"]);
+    }
+
+    #[test]
     fn duplo_clique_no_mesmo_ponto() {
         let mut r = Rig::new();
         r.one(30, &OPEN);
@@ -1477,15 +1566,19 @@ mod tests {
         assert!(r.c.mouse.left_is_down());
         r.run(3, &[]);
         assert!(r.c.mouse.left_is_down() && r.c.view().visible);
-        r.run(20, &[]);
+        r.run(30, &[]);
         assert!(!r.c.mouse.left_is_down() && !r.c.view().visible && !r.c.hand_active(r.t));
-        // câmera lenta: some por 0,4 s e volta com a pinça feita
+        // some por 0,5 s com a pinça feita (mão borrada no arrasto): continua apertado
         r.one(10, &OPEN);
         r.one(5, &pinch_l());
-        r.t += 0.2;
+        r.t += 0.25;
         r.c.update(&[], 640.0, 480.0, r.t);
-        r.t += 0.2;
+        r.t += 0.25;
         r.c.update(&[obs(&pinch_l(), 0.0, 0.0, &[])], 640.0, 480.0, r.t);
+        assert!(r.c.mouse.left_is_down(), "perda curta não pode soltar");
+        // some por mais de 1 s: solta, e só clica de novo depois de abrir a mão
+        r.t += 1.2;
+        r.c.update(&[], 640.0, 480.0, r.t);
         assert!(!r.c.mouse.left_is_down());
         r.one(5, &pinch_l());
         assert!(!r.c.mouse.left_is_down(), "não pode clicar antes de abrir a mão");
@@ -1624,6 +1717,7 @@ mod tests {
         assert_eq!(s.visual, Visual::Esqueleto);
         assert_eq!(s.hand_size, HAND_SIZE_MAX);
         assert!(s.on_i <= 0.40 && s.off_i <= 0.70, "limites fora da faixa são corrigidos");
+        assert!(!s.calibrated && s.version == SETTINGS_VERSION, "calibração da medida antiga não vale");
         assert_eq!(thresholds_from(0.1, 1.0), (0.325, 0.505));
     }
 }

@@ -7,6 +7,8 @@ mod text;
 mod tracker;
 mod win;
 
+use std::fs::File;
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::time::Instant;
@@ -28,10 +30,11 @@ struct Args {
     show_cursor: bool,
     keep_console: bool,
     gpu: bool,
+    log: Option<String>,
 }
 
 fn parse_args() -> Args {
-    let mut a = Args { camera: 0, no_mouse: false, show_cursor: false, keep_console: false, gpu: false };
+    let mut a = Args { camera: 0, no_mouse: false, show_cursor: false, keep_console: false, gpu: false, log: None };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         match arg.as_str() {
@@ -40,6 +43,7 @@ fn parse_args() -> Args {
             "--mostrar-cursor" => a.show_cursor = true,
             "--manter-console" => a.keep_console = true,
             "--gpu" => a.gpu = true,
+            "--registro" => a.log = it.next(),
             other => println!("Opção desconhecida ignorada: {other}"),
         }
     }
@@ -79,6 +83,22 @@ fn light_lut(mean: f32) -> Option<[u8; 256]> {
         *v = ((i as f32 / 255.0).powf(0.8) * 255.0 * gain.powf(0.85)).min(255.0) as u8;
     }
     Some(lut)
+}
+
+/// Uma linha por quadro: tempo, botão apertado, nº de mãos e, para cada mão,
+/// confiança, 21 pontos na imagem (x, y) e 21 pontos em 3D (x, y, z em metros).
+fn write_log(w: &mut impl Write, t: f64, dets: &[tracker::HandDet], left_down: bool) {
+    let mut line = format!("{t:.4},{},{}", left_down as u8, dets.len());
+    for d in dets {
+        line += &format!(",{:.3}", d.presence);
+        for p in &d.pts {
+            line += &format!(",{:.1},{:.1}", p[0], p[1]);
+        }
+        for p in &d.world {
+            line += &format!(",{:.5},{:.5},{:.5}", p[0], p[1], p[2]);
+        }
+    }
+    let _ = writeln!(w, "{line}");
 }
 
 fn make_hand_windows(hand_px: f32) -> Result<(Vec<win::Layered>, i32), String> {
@@ -159,6 +179,10 @@ fn run(args: &Args) -> Result<(), String> {
         win::minimize_console();
     }
 
+    let mut log = match &args.log {
+        Some(path) => Some(BufWriter::new(File::create(path).map_err(|e| format!("não consegui criar {path}: {e}"))?)),
+        None => None,
+    };
     let mut auto_calib = !ctrl.settings.calibrated;
     let mut lut: Option<[u8; 256]> = None;
     let mut frames = 0u64;
@@ -269,7 +293,7 @@ fn run(args: &Args) -> Result<(), String> {
                 for (k, p) in d.pts.iter().enumerate() {
                     pts[k] = (p[0], p[1]);
                 }
-                HandObs { pts, world: Some(d.world) }
+                HandObs { pts, world: Some(d.world), presence: d.presence }
             })
             .collect();
         if !obs.is_empty() && auto_calib && !ctrl.paused {
@@ -277,6 +301,9 @@ fn run(args: &Args) -> Result<(), String> {
             auto_calib = false;
         }
         ctrl.update(&obs, fw as f32, fh as f32, t);
+        if let Some(w) = log.as_mut() {
+            write_log(w, t, &dets, ctrl.mouse.left_is_down());
+        }
 
         for ev in ctrl.pop_events() {
             match ev {
