@@ -60,8 +60,8 @@ const CLOSING_HOLD: f64 = 0.12;
 const VETO_3D: f32 = 0.45; // em 3D os dedos estão claramente separados (mão de lado): não é pinça
 const DRAG_START: f32 = 0.012; // movimento (fração da altura da tela) para começar a arrastar
 const FREEZE_AFTER_CLICK: f64 = 0.25;
-const LOST_GRACE: f64 = 0.35; // s sem ver a mão antes de considerá-la perdida
-const HOLD_GRACE: f64 = 0.8; // o mesmo com o botão apertado (a mão some fácil quando borra no arrasto)
+const LOST_GRACE: f64 = 0.5; // s sem ver a mão antes de considerá-la perdida
+const HOLD_GRACE: f64 = 1.2; // o mesmo com o botão apertado (a mão some fácil quando borra no arrasto)
 pub const FADE_TIME: f64 = 0.5;
 pub const PULSE_TIME: f64 = 0.35;
 const TOUCH_WAIT: f64 = 0.18; // s esperando a outra mão antes de clicar (pode ser zoom)
@@ -1569,7 +1569,7 @@ mod tests {
         assert!(r.c.mouse.left_is_down());
         r.run(3, &[]);
         assert!(r.c.mouse.left_is_down() && r.c.view().visible);
-        r.run(30, &[]);
+        r.run(45, &[]);
         assert!(!r.c.mouse.left_is_down() && !r.c.view().visible && !r.c.hand_active(r.t));
         // some por 0,5 s com a pinça feita (mão borrada no arrasto): continua apertado
         r.one(10, &OPEN);
@@ -1579,8 +1579,8 @@ mod tests {
         r.t += 0.25;
         r.c.update(&[obs(&pinch_l(), 0.0, 0.0, &[])], 640.0, 480.0, r.t);
         assert!(r.c.mouse.left_is_down(), "perda curta não pode soltar");
-        // some por mais de 1 s: solta, e só clica de novo depois de abrir a mão
-        r.t += 1.2;
+        // some por mais de 1,2 s: solta, e só clica de novo depois de abrir a mão
+        r.t += 1.5;
         r.c.update(&[], 640.0, 480.0, r.t);
         assert!(!r.c.mouse.left_is_down());
         r.one(5, &pinch_l());
