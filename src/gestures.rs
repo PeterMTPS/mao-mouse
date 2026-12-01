@@ -60,6 +60,8 @@ const CLOSING_HOLD: f64 = 0.12;
 const VETO_3D: f32 = 0.45; // em 3D os dedos estão claramente separados (mão de lado): não é pinça
 const DRAG_START: f32 = 0.012; // movimento (fração da altura da tela) para começar a arrastar
 const FREEZE_AFTER_CLICK: f64 = 0.25;
+const AIM_HOLD_PROGRESS: f32 = 0.3; // dedos fechando: o cursor para onde está
+const AIM_HOLD_RADIUS: f32 = 3.0; // em múltiplos de DRAG_START: mover mais que isso solta a mira
 const LOST_GRACE: f64 = 0.5; // s sem ver a mão antes de considerá-la perdida
 const HOLD_GRACE: f64 = 1.2; // o mesmo com o botão apertado (a mão some fácil quando borra no arrasto)
 pub const FADE_TIME: f64 = 0.5;
@@ -729,6 +731,7 @@ pub struct Controller {
     press_target: P2, // onde a mão apontava no clique (o clique pode ter sido encaixado em outro ponto)
     dragging: bool,
     freeze: Option<(f64, P2)>,
+    aim_hold: Option<(P2, P2)>, // (posição do cursor, alvo da mão) quando os dedos começaram a fechar
     scroll_cnt: u32,
     scroll_lost: u32,
     pub scrolling: bool,
@@ -753,7 +756,7 @@ impl Controller {
             touch_cnt: 0, touch_release: 0, press_cnt: 0, release_t: 0.0, right_cnt: 0,
             press_wait: None, right_latched: false, press_pos: (0.0, 0.0),
             press_target: (0.0, 0.0), dragging: false,
-            freeze: None, scroll_cnt: 0, scroll_lost: 0, scrolling: false, scroll_ref: 0.0,
+            freeze: None, aim_hold: None, scroll_cnt: 0, scroll_lost: 0, scrolling: false, scroll_ref: 0.0,
             scroll_acc: 0.0, scroll_pos: (0.0, 0.0), frame_size: (640.0, 480.0),
         }
     }
@@ -1214,6 +1217,19 @@ impl Controller {
                 cursor = if self.dragging { target } else { self.press_pos };
             }
         } else {
+            // os dedos fechando puxam a mão junto: o cursor fica parado até o clique,
+            // a não ser que a mão se mova de propósito
+            let h = &self.hands[p];
+            let closing = h.progress_i.max(h.progress_m) > AIM_HOLD_PROGRESS || now < h.closing_until;
+            self.aim_hold = match self.aim_hold {
+                _ if !closing || h.need_open => None,
+                Some((_, t0)) if dist(target, t0) > AIM_HOLD_RADIUS * self.drag_px => None,
+                Some(hold) => Some(hold),
+                None => Some((self.cursor.unwrap_or(target), target)),
+            };
+            if let Some((pos, _)) = self.aim_hold {
+                cursor = pos;
+            }
             let is_pinch = self.hands[p].pinching(c);
             if sure {
                 self.press_cnt = if is_pinch { self.press_cnt + 1 } else { 0 };
@@ -1232,7 +1248,7 @@ impl Controller {
                 self.press_wait = None;
             }
             if ready {
-                let mut pos = if self.frozen(now, target) { self.freeze.unwrap().1 } else { target };
+                let mut pos = if self.frozen(now, target) { self.freeze.unwrap().1 } else { cursor };
                 if let Some((t, lp)) = self.last_click {
                     if now - t < self.dbl_time && dist(pos, lp) < self.dbl_px {
                         pos = lp; // duplo clique sai no mesmo ponto
@@ -1247,6 +1263,7 @@ impl Controller {
                 self.press_target = target;
                 self.dragging = false;
                 self.freeze = None;
+                self.aim_hold = None;
                 self.last_click = Some((now, pos));
                 self.pulses.push((now, PulseKind::Left, pos));
                 cursor = pos;
@@ -1265,16 +1282,19 @@ impl Controller {
                     self.right_cnt = if is_right { self.right_cnt + 1 } else { 0 };
                 }
                 if sure && is_right && (self.right_cnt >= CONFIRM_FRAMES || r_m < c.on_m * STRONG_PINCH) {
-                    let pos = if self.frozen(now, target) { self.freeze.unwrap().1 } else { target };
+                    let pos = if self.frozen(now, target) { self.freeze.unwrap().1 } else { cursor };
                     self.move_cursor(pos);
                     self.mouse.right_click();
+                    self.aim_hold = None;
                     self.right_latched = true;
                     self.right_cnt = 0;
                     self.freeze = Some((now + FREEZE_AFTER_CLICK, pos));
                     self.pulses.push((now, PulseKind::Right, pos));
                 }
             }
-            cursor = if self.frozen(now, target) { self.freeze.unwrap().1 } else { target };
+            if self.frozen(now, target) {
+                cursor = self.freeze.unwrap().1;
+            }
         }
 
         self.move_cursor(cursor);
@@ -1497,6 +1517,22 @@ mod tests {
         assert!(r.c.mouse.left_is_down(), "soltou cedo demais");
         r.run(4, &[obs(&OPEN, 0.04, 0.0, &[])]);
         assert_eq!(r.kinds(), vec!["LD", "LU"]);
+    }
+
+    #[test]
+    fn mao_escorregando_ao_fechar_nao_tira_a_mira() {
+        let mut r = Rig::new();
+        r.one(30, &OPEN);
+        let c0 = r.pos();
+        // a mão inteira desce um pouco enquanto os dedos fecham (~20 px na tela)
+        for i in 1..=6 {
+            let k = i as f32 / 6.0;
+            r.run(1, &[obs(&interp(&OPEN, &pinch_l(), k), 0.0, 0.005 * k, &[])]);
+        }
+        r.run(4, &[obs(&pinch_l(), 0.0, 0.005, &[])]);
+        assert_eq!(r.kinds(), vec!["LD"]);
+        let press = r.pos();
+        assert!(dist((press.0 as f32, press.1 as f32), (c0.0 as f32, c0.1 as f32)) <= 3.0, "{c0:?} {press:?}");
     }
 
     #[test]
