@@ -60,8 +60,11 @@ const CLOSING_HOLD: f64 = 0.12;
 const VETO_3D: f32 = 0.45; // em 3D os dedos estão claramente separados (mão de lado): não é pinça
 const DRAG_START: f32 = 0.012; // movimento (fração da altura da tela) para começar a arrastar
 const FREEZE_AFTER_CLICK: f64 = 0.25;
-const AIM_HOLD_PROGRESS: f32 = 0.3; // dedos fechando: o cursor para onde está
+const AIM_HOLD_PROGRESS: f32 = 0.35; // dedos fechando com a mão quase parada: o cursor para onde está
+const AIM_HOLD_SPEED: f32 = 1.5; // palmas/s: acima disso a mão está se movendo de propósito
 const AIM_HOLD_RADIUS: f32 = 3.0; // em múltiplos de DRAG_START: mover mais que isso solta a mira
+const AIM_HOLD_MAX: f64 = 0.6; // s: sem clique nesse tempo, o cursor volta a seguir a mão
+const AIM_RETURN: f32 = 0.12; // s: ao soltar a mira, o cursor desliza até a mão em vez de pular
 const LOST_GRACE: f64 = 0.5; // s sem ver a mão antes de considerá-la perdida
 const HOLD_GRACE: f64 = 1.2; // o mesmo com o botão apertado (a mão some fácil quando borra no arrasto)
 pub const FADE_TIME: f64 = 0.5;
@@ -731,7 +734,9 @@ pub struct Controller {
     press_target: P2, // onde a mão apontava no clique (o clique pode ter sido encaixado em outro ponto)
     dragging: bool,
     freeze: Option<(f64, P2)>,
-    aim_hold: Option<(P2, P2)>, // (posição do cursor, alvo da mão) quando os dedos começaram a fechar
+    aim_hold: Option<(P2, P2, f64)>, // (posição do cursor, alvo da mão, início) quando os dedos começaram a fechar
+    aim_offset: P2,                  // diferença que sobra ao soltar a mira; some aos poucos
+    aim_armed: bool,                 // a mira solta sem clique só volta depois de abrir os dedos
     scroll_cnt: u32,
     scroll_lost: u32,
     pub scrolling: bool,
@@ -756,7 +761,7 @@ impl Controller {
             touch_cnt: 0, touch_release: 0, press_cnt: 0, release_t: 0.0, right_cnt: 0,
             press_wait: None, right_latched: false, press_pos: (0.0, 0.0),
             press_target: (0.0, 0.0), dragging: false,
-            freeze: None, aim_hold: None, scroll_cnt: 0, scroll_lost: 0, scrolling: false, scroll_ref: 0.0,
+            freeze: None, aim_hold: None, aim_offset: (0.0, 0.0), aim_armed: true, scroll_cnt: 0, scroll_lost: 0, scrolling: false, scroll_ref: 0.0,
             scroll_acc: 0.0, scroll_pos: (0.0, 0.0), frame_size: (640.0, 480.0),
         }
     }
@@ -1218,18 +1223,31 @@ impl Controller {
             }
         } else {
             // os dedos fechando puxam a mão junto: o cursor fica parado até o clique,
-            // a não ser que a mão se mova de propósito
+            // a não ser que a mão se mova de propósito ou o clique não venha
             let h = &self.hands[p];
-            let closing = h.progress_i.max(h.progress_m) > AIM_HOLD_PROGRESS || now < h.closing_until;
-            self.aim_hold = match self.aim_hold {
-                _ if !closing || h.need_open => None,
-                Some((_, t0)) if dist(target, t0) > AIM_HOLD_RADIUS * self.drag_px => None,
-                Some(hold) => Some(hold),
-                None => Some((self.cursor.unwrap_or(target), target)),
-            };
-            if let Some((pos, _)) = self.aim_hold {
-                cursor = pos;
+            let progress = h.progress_i.max(h.progress_m);
+            let closing = progress > AIM_HOLD_PROGRESS && h.speed < AIM_HOLD_SPEED && !h.need_open;
+            if progress < 0.5 * AIM_HOLD_PROGRESS {
+                self.aim_armed = true;
             }
+            let k = if dt > 0.0 { (-dt / AIM_RETURN).exp() } else { 1.0 };
+            self.aim_offset = (self.aim_offset.0 * k, self.aim_offset.1 * k);
+            self.aim_hold = match self.aim_hold {
+                Some((pos, t0, since)) if closing && dist(target, t0) <= AIM_HOLD_RADIUS * self.drag_px && now - since < AIM_HOLD_MAX => {
+                    Some((pos, t0, since))
+                }
+                Some((pos, _, _)) => {
+                    self.aim_offset = (pos.0 - target.0, pos.1 - target.1);
+                    self.aim_armed = false;
+                    None
+                }
+                None if closing && self.aim_armed => Some((self.cursor.unwrap_or(target), target, now)),
+                None => None,
+            };
+            cursor = match self.aim_hold {
+                Some((pos, _, _)) => pos,
+                None => (target.0 + self.aim_offset.0, target.1 + self.aim_offset.1),
+            };
             let is_pinch = self.hands[p].pinching(c);
             if sure {
                 self.press_cnt = if is_pinch { self.press_cnt + 1 } else { 0 };
@@ -1264,6 +1282,7 @@ impl Controller {
                 self.dragging = false;
                 self.freeze = None;
                 self.aim_hold = None;
+                self.aim_offset = (0.0, 0.0);
                 self.last_click = Some((now, pos));
                 self.pulses.push((now, PulseKind::Left, pos));
                 cursor = pos;
@@ -1286,6 +1305,7 @@ impl Controller {
                     self.move_cursor(pos);
                     self.mouse.right_click();
                     self.aim_hold = None;
+                    self.aim_offset = (0.0, 0.0);
                     self.right_latched = true;
                     self.right_cnt = 0;
                     self.freeze = Some((now + FREEZE_AFTER_CLICK, pos));
@@ -1532,7 +1552,29 @@ mod tests {
         r.run(4, &[obs(&pinch_l(), 0.0, 0.005, &[])]);
         assert_eq!(r.kinds(), vec!["LD"]);
         let press = r.pos();
-        assert!(dist((press.0 as f32, press.1 as f32), (c0.0 as f32, c0.1 as f32)) <= 3.0, "{c0:?} {press:?}");
+        // a mira só para quando a pinça já está fechando: sobra menos da metade do escorregão
+        assert!(dist((press.0 as f32, press.1 as f32), (c0.0 as f32, c0.1 as f32)) <= 7.0, "{c0:?} {press:?}");
+    }
+
+    #[test]
+    fn pinca_pela_metade_nao_prende_o_cursor() {
+        let mut r = Rig::new();
+        r.one(30, &OPEN);
+        let half = interp(&OPEN, &pinch_l(), 0.7);
+        r.one(30, &half);
+        assert!(r.kinds().is_empty());
+        assert!(r.c.main().progress_i > AIM_HOLD_PROGRESS, "a pinça pela metade tem que ligar a mira parada");
+        // passado o tempo máximo da mira, o cursor volta a seguir a mão, sem pulo
+        let start = r.pos();
+        let mut prev = start;
+        let mut max_step = 0;
+        for i in 1..=15 {
+            r.run(1, &[obs(&half, 0.002 * i as f32, 0.0, &[])]);
+            max_step = max_step.max((r.pos().0 - prev.0).abs());
+            prev = r.pos();
+        }
+        assert!(r.pos().0 - start.0 > 80, "{start:?} -> {:?}", r.pos());
+        assert!(max_step < 30, "passo máximo {max_step}");
     }
 
     #[test]
