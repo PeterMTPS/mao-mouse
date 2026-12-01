@@ -38,6 +38,9 @@ const SCALE_BONES: [(usize, usize); 9] = [(0, 5), (0, 9), (0, 13), (0, 17), (5, 
 
 pub const REGION_CX: f32 = 0.50; // centro da área ativa (fração do quadro da câmera)
 pub const REGION_CY: f32 = 0.45;
+/// A área ativa é mais baixa que a proporção da tela: chegar na borda de baixo
+/// da tela não pode exigir descer a mão até o pulso sair da imagem.
+const REGION_H_FACTOR: f32 = 0.8;
 pub const REGION_W_MIN: f32 = 0.25;
 pub const REGION_W_MAX: f32 = 0.90;
 pub const HAND_SCREEN: f32 = 0.085; // tamanho da palma desenhada (fração da altura da tela)
@@ -762,7 +765,7 @@ impl Controller {
     /// Área do quadro da câmera (em px) que corresponde à tela inteira.
     pub fn region(&self, fw: f32, fh: f32) -> (f32, f32, f32, f32) {
         let rw = self.settings.region_w;
-        let rh = (rw * (fw / fh) * (self.sh / self.sw)).min(0.95);
+        let rh = (rw * (fw / fh) * (self.sh / self.sw) * REGION_H_FACTOR).min(0.95);
         let x0 = clamp(REGION_CX - rw / 2.0, 0.0, 1.0 - rw);
         let y0 = clamp(REGION_CY - rh / 2.0, 0.0, 1.0 - rh);
         (x0 * fw, y0 * fh, rw * fw, rh * fh)
