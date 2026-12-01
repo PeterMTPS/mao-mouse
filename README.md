@@ -68,7 +68,7 @@ MaoMouse.exe [--camera N] [--sem-mouse] [--mostrar-cursor] [--manter-console] [-
 
 ## Problemas comuns
 
-- **Pouca luz:** a webcam reduz a taxa de quadros e a mão fica difícil de reconhecer. Uma luz de frente para você resolve mais que qualquer ajuste.
+- **Pouca luz:** o app pede para a câmera manter 30 quadros por segundo em vez de alongar a exposição. Mesmo assim a imagem fica escura e com ruído, e a mão fica difícil de reconhecer. Uma luz de frente para você resolve mais que qualquer ajuste.
 - **Cliques falhando ou saindo sozinhos:** aperte F9 e calibre de novo, fechando bem a pinça.
 - **A setinha sumiu depois de um travamento:** abra e feche o app, ou rode `MaoMouse.exe --restaurar-cursor`.
 
@@ -76,7 +76,7 @@ MaoMouse.exe [--camera N] [--sem-mouse] [--mostrar-cursor] [--manter-console] [-
 
 - `tracker.rs`: modelos de palma e de pontos da mão, rodando no ONNX Runtime. A palma só é procurada quando falta uma mão. Nos outros quadros, o recorte vem dos pontos do quadro anterior, adiantado pela velocidade da mão.
 - `gestures.rs`: transforma os 21 pontos de cada mão em ações. A pinça é medida na imagem, da ponta do polegar até a última falange do dedo. A estimativa de profundidade só serve para não clicar quando a mão está de lado. Os testes usam mãos simuladas (`cargo test`).
-- `camera.rs`: captura pelo Media Foundation.
+- `camera.rs`: captura pelo Media Foundation. Desliga a prioridade da exposição automática para não cair para 15 fps no escuro.
 - `win.rs`: cuida da parte do Windows:
   - mouse (`SendInput`) e toque (`InjectTouchInput`);
   - janelas transparentes;
