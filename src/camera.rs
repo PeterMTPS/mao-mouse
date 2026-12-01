@@ -9,6 +9,10 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use windows::Win32::Foundation::HANDLE;
+use windows::Win32::Media::KernelStreaming::{
+    IKsControl, KSPROPERTY_CAMERACONTROL_AUTO_EXPOSURE_PRIORITY, KSPROPERTY_CAMERACONTROL_FLAGS_MANUAL, KSPROPERTY_CAMERACONTROL_S,
+    KSPROPERTY_TYPE_GET, KSPROPERTY_TYPE_SET, PROPSETID_VIDCAP_CAMERACONTROL,
+};
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree};
 use windows::Win32::System::Threading::SetEvent;
@@ -160,6 +164,13 @@ unsafe fn capture(index: usize, tx: &mpsc::Sender<Result<CameraInfo, String>>, s
         let rate = cur.GetUINT64(&MF_MT_FRAME_RATE).unwrap_or(30 << 32 | 1);
         let fps = (rate >> 32) as f32 / ((rate & 0xffff_ffff) as f32).max(1.0);
         let default_stride = cur.GetUINT32(&MF_MT_DEFAULT_STRIDE).map(|v| v as i32).unwrap_or(-((w * 4) as i32));
+        // Com a "prioridade da exposição automática" ligada (o padrão), a câmera
+        // alonga a exposição no escuro e cai para 15 fps. Desligada, ela mantém os
+        // 30 fps e compensa com ganho; a imagem fica só um pouco mais escura.
+        let _priority = source.cast::<IKsControl>().ok().and_then(|ks| {
+            let original = exposure_priority(&ks, None)?;
+            (original != 0 && exposure_priority(&ks, Some(0)).is_some()).then_some(RestorePriority(ks, original))
+        });
         let _ = tx.send(Ok(CameraInfo { name, w: w as u32, h: h as u32, fps }));
 
         let mut failures = 0;
@@ -210,6 +221,34 @@ unsafe fn capture(index: usize, tx: &mpsc::Sender<Result<CameraInfo, String>>, s
         }
     }
     Ok(())
+}
+
+/// Lê (`set` = None) ou muda a prioridade da exposição automática. Devolve o valor.
+unsafe fn exposure_priority(ks: &IKsControl, set: Option<i32>) -> Option<i32> {
+    let mut p = KSPROPERTY_CAMERACONTROL_S::default();
+    p.Property.Anonymous.Anonymous.Set = PROPSETID_VIDCAP_CAMERACONTROL;
+    p.Property.Anonymous.Anonymous.Id = KSPROPERTY_CAMERACONTROL_AUTO_EXPOSURE_PRIORITY.0 as u32;
+    p.Property.Anonymous.Anonymous.Flags = if set.is_some() { KSPROPERTY_TYPE_SET } else { KSPROPERTY_TYPE_GET };
+    if let Some(v) = set {
+        p.Value = v;
+        p.Flags = KSPROPERTY_CAMERACONTROL_FLAGS_MANUAL as u32;
+    }
+    let mut out = p;
+    let size = std::mem::size_of::<KSPROPERTY_CAMERACONTROL_S>() as u32;
+    let mut returned = 0u32;
+    unsafe { ks.KsProperty(&p.Property, size, &mut out as *mut _ as *mut _, size, &mut returned).ok()? };
+    Some(out.Value)
+}
+
+/// Devolve a prioridade da exposição original quando a captura termina.
+struct RestorePriority(IKsControl, i32);
+
+impl Drop for RestorePriority {
+    fn drop(&mut self) {
+        unsafe {
+            exposure_priority(&self.0, Some(self.1));
+        }
+    }
 }
 
 /// BGRX (Windows) -> RGB, espelhando na horizontal.
